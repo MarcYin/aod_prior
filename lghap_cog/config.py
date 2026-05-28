@@ -56,6 +56,7 @@ COG_PROFILE: dict[str, str | int | bool] = {
     "tiled": True,
     "blockxsize": 512,
     "blockysize": 512,
+    "num_threads": "ALL_CPUS",
     "bigtiff": "IF_SAFER",
 }
 

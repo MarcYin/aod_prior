@@ -1,8 +1,10 @@
-"""NetCDF → Cloud-Optimized GeoTIFF conversion.
+"""NetCDF → tiled LZW GeoTIFF conversion.
 
-Each daily LGHAP v2 NetCDF holds a single 2-D AOD grid covering the global land area.
-We extract that variable, attach an EPSG:4326 georeference derived from the lon/lat
-coords, and write a tiled LZW-compressed COG with internal overviews.
+Each daily LGHAP v2 NetCDF holds a single 2-D AOD grid (stored on disk as
+zlib-compressed uint16 in (lon, lat) order) covering the global land area. We
+read it in its compact native dtype, reorient it to a north-up (lat, lon) grid
+with numpy, attach an EPSG:4326 georeference derived from the lon/lat coords,
+and write a 512x512-tiled LZW GeoTIFF (no internal overviews) for fast subsets.
 """
 from __future__ import annotations
 
@@ -57,24 +59,38 @@ def _find_lat_lon_names(obj: xr.DataArray | xr.Dataset) -> tuple[str, str]:
     return lat, lon
 
 
-def _orient_north_up(da: xr.DataArray, lat_name: str, lon_name: str) -> tuple[xr.DataArray, Any]:
-    """Transpose to (lat, lon), flip lat to descending, return (da, transform)."""
-    da = da.transpose(lat_name, lon_name)
+def _transform_from_coords(lat: np.ndarray, lon: np.ndarray) -> tuple[Any, bool]:
+    """Build an EPSG:4326 transform from coord centres.
 
-    lat = da[lat_name].values
-    lon = da[lon_name].values
-    if lat[1] > lat[0]:  # ascending → flip so first row is north
-        da = da.isel({lat_name: slice(None, None, -1)})
-        lat = da[lat_name].values
-
+    Returns (transform, lat_is_ascending). The transform always describes a
+    north-up grid (row 0 = northernmost), so callers must flip the data rows
+    when lat_is_ascending is True.
+    """
+    ascending = bool(lat[1] > lat[0])
     dlat = abs(float(lat[1] - lat[0]))
     dlon = abs(float(lon[1] - lon[0]))
-    lat_top = float(lat[0]) + dlat / 2
-    lat_bot = float(lat[-1]) - dlat / 2
+    lat_hi = max(float(lat[0]), float(lat[-1])) + dlat / 2
+    lat_lo = min(float(lat[0]), float(lat[-1])) - dlat / 2
     lon_left = float(lon[0]) - dlon / 2
     lon_right = float(lon[-1]) + dlon / 2
-    transform = from_bounds(lon_left, lat_bot, lon_right, lat_top, lon.size, lat.size)
-    return da, transform
+    transform = from_bounds(lon_left, lat_lo, lon_right, lat_hi, lon.size, lat.size)
+    return transform, ascending
+
+
+def _orient_to_lat_lon(
+    raw: np.ndarray, dims: tuple[str, ...], lat_name: str, ascending: bool
+) -> np.ndarray:
+    """Reorder a native-order array to a contiguous north-up (lat, lon) grid.
+
+    Done with numpy on the raw (small-dtype) array rather than via xarray's
+    lazy ``.values`` on a decoded float64 array — the latter forces a
+    cache-hostile strided copy and is ~7x slower for these grids.
+    """
+    if dims.index(lat_name) != 0:  # source is (lon, lat) → transpose to (lat, lon)
+        raw = raw.T
+    if ascending:  # make row 0 the northernmost
+        raw = raw[::-1]
+    return np.ascontiguousarray(raw)
 
 
 def _resolve_aod_dataarray(ds: xr.Dataset, var: str) -> xr.DataArray:
@@ -92,27 +108,66 @@ UINT16_SCALE = 0.001  # uint16 covers AOD 0..65.534
 UINT16_FILL = 65535
 
 
-def _encode_scaled_int(
-    arr: np.ndarray, scale: float, fill: int, np_dtype: np.dtype
-) -> np.ndarray:
-    """AOD → scaled integer array, NaN → fill, out-of-range clipped to fill-1."""
-    finite = np.isfinite(arr)
-    out = np.full(arr.shape, fill, dtype=np_dtype)
-    if finite.any():
-        out[finite] = np.clip(np.rint(arr[finite] / scale), 0, fill - 1).astype(np_dtype)
-    return out
+def _valid_mask(raw: np.ndarray, src_fill: Any) -> np.ndarray:
+    """Boolean mask of real (non-fill, finite) source pixels."""
+    if src_fill is None or (isinstance(src_fill, float) and np.isnan(src_fill)):
+        if np.issubdtype(raw.dtype, np.floating):
+            return np.isfinite(raw)
+        return np.ones(raw.shape, dtype=bool)
+    valid = raw != src_fill
+    if np.issubdtype(raw.dtype, np.floating):
+        valid &= np.isfinite(raw)
+    return valid
 
 
-def _encode(arr: np.ndarray, dtype: str) -> tuple[np.ndarray, Any | None, int, str]:
-    """Return (encoded_array, nodata, predictor, dtype_str)."""
-    if dtype == "float64":
-        return arr.astype(np.float64, copy=False), float("nan"), 3, "float64"
-    if dtype == "float32":
-        return arr.astype(np.float32, copy=False), float("nan"), 3, "float32"
+def _encode(
+    raw: np.ndarray,
+    src_scale: float,
+    src_offset: float,
+    src_fill: Any,
+    dtype: str,
+) -> tuple[np.ndarray, Any | None, int, str]:
+    """Re-encode the raw source grid into the requested output dtype.
+
+    ``raw`` holds the on-disk integer (or float) values; physical AOD is
+    ``raw * src_scale + src_offset``. Work happens on the valid subset only so
+    we never materialise a full-resolution float64 grid.
+    Returns (encoded_array, nodata, predictor, dtype_str).
+    """
+    valid = _valid_mask(raw, src_fill)
+
+    def phys(sel: np.ndarray) -> np.ndarray:  # physical AOD for selected pixels
+        out = sel.astype(np.float32)
+        if src_scale != 1.0:
+            out *= np.float32(src_scale)
+        if src_offset != 0.0:
+            out += np.float32(src_offset)
+        return out
+
+    if dtype in ("float32", "float64"):
+        npdt = np.float32 if dtype == "float32" else np.float64
+        out = np.full(raw.shape, np.nan, dtype=npdt)
+        out[valid] = raw[valid].astype(npdt) * src_scale + src_offset
+        return out, float("nan"), 3, dtype
+
     if dtype == "uint16":
-        return _encode_scaled_int(arr, UINT16_SCALE, UINT16_FILL, np.uint16), UINT16_FILL, 2, "uint16"
+        # Pass through untouched when the source already uses this exact encoding.
+        if (
+            raw.dtype == np.uint16
+            and abs(src_scale - UINT16_SCALE) < 1e-12
+            and src_offset == 0.0
+            and src_fill == UINT16_FILL
+        ):
+            return raw, UINT16_FILL, 2, "uint16"
+        out = np.full(raw.shape, UINT16_FILL, dtype=np.uint16)
+        out[valid] = np.clip(np.rint(phys(raw[valid]) / UINT16_SCALE), 0, UINT16_FILL - 1).astype(np.uint16)
+        return out, UINT16_FILL, 2, "uint16"
+
     if dtype == "uint8":
-        return _encode_scaled_int(arr, UINT8_SCALE, UINT8_FILL, np.uint8), UINT8_FILL, 2, "uint8"
+        out = np.full(raw.shape, UINT8_FILL, dtype=np.uint8)
+        out[valid] = np.clip(np.rint(phys(raw[valid]) / UINT8_SCALE), 0, UINT8_FILL - 1).astype(np.uint8)
+        return out, UINT8_FILL, 2, "uint8"
+
     raise ConversionError(f"unsupported dtype: {dtype}")
 
 
@@ -146,15 +201,27 @@ def convert_nc_to_cog(
 
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    with xr.open_dataset(nc_path, decode_coords="all") as ds:
+    # mask_and_scale=False keeps the data in its compact on-disk dtype (uint16)
+    # instead of decoding to float64 — 4x less memory bandwidth through the
+    # transpose and encode steps.
+    with xr.open_dataset(nc_path, mask_and_scale=False, decode_coords="all") as ds:
         var = var_hint if (var_hint and var_hint in ds.data_vars) else _pick_aod_var(ds)
         da = _resolve_aod_dataarray(ds, var)
         lat_name, lon_name = _find_lat_lon_names(da)
-        da, transform = _orient_north_up(da, lat_name, lon_name)
-        arr_raw = da.values  # now (lat, lon), north-up
-        nrows, ncols = arr_raw.shape
 
-        arr, nodata, predictor, dtype_str = _encode(arr_raw, out_dtype)
+        lat = da[lat_name].values
+        lon = da[lon_name].values
+        transform, ascending = _transform_from_coords(lat, lon)
+
+        src_scale = float(da.attrs.get("scale_factor", da.encoding.get("scale_factor", 1.0)))
+        src_offset = float(da.attrs.get("add_offset", da.encoding.get("add_offset", 0.0)))
+        src_fill = da.attrs.get(
+            "_FillValue", da.attrs.get("missing_value", da.encoding.get("_FillValue"))
+        )
+
+        raw = _orient_to_lat_lon(da.values, da.dims, lat_name, ascending)
+        arr, nodata, predictor, dtype_str = _encode(raw, src_scale, src_offset, src_fill, out_dtype)
+        nrows, ncols = arr.shape
 
         profile: dict[str, Any] = {
             **COG_PROFILE,
