@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# OS
+.DS_Store
+
+# Claude local settings
+.claude/settings.local.json
+
+# --- Data & generated artifacts (large; never commit) ---
+data/
+cogs/
+manifest*.csv
+
+# Safety net: raw + derived geodata
+*.zip
+*.nc
+*.tif
+*.tif.tmp
